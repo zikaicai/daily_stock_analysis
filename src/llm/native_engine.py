@@ -437,17 +437,25 @@ def _entry_secrets(
     url: Optional[str] = None,
     headers: Optional[Mapping[str, Any]] = None,
 ) -> List[str]:
-    merged_headers: Dict[str, Any] = dict(entry.extra_headers)
+    submitted_extra_headers: Dict[str, Any] = dict(entry.extra_headers)
+    disable_env_expansion = bool(kwargs.get("_dsa_disable_env_expansion"))
     for key in ("extra_headers", "headers", "default_headers"):
         raw = kwargs.get(key)
         if isinstance(raw, Mapping):
-            merged_headers.update(resolve_headers_env(raw))
+            if disable_env_expansion:
+                for hk, hv in raw.items():
+                    if str(hk).strip() and hv is not None:
+                        submitted_extra_headers[str(hk).strip()] = str(hv)
+            else:
+                submitted_extra_headers.update(resolve_headers_env(raw))
+    merged_headers: Dict[str, Any] = dict(submitted_extra_headers)
     if isinstance(headers, Mapping):
         merged_headers.update(headers)
     return collect_secret_values(
         entry.api_key,
         kwargs.get("api_key"),
         headers=merged_headers,
+        extra_headers=submitted_extra_headers,
         url=url or entry.endpoint_url or entry.api_base,
     )
 
@@ -661,11 +669,21 @@ def execute_pooled_completion(
             attempt_kwargs: Dict[str, Any] = dict(kwargs)
             if restrict_cross_origin:
                 attempt_kwargs["_dsa_skip_sensitive_caller_headers"] = True
+            if remaining is not None:
+                attempt_kwargs["_dsa_auth_timeout"] = remaining
 
             url, headers, payload, prepared_timeout = prepare_request_fn(
                 entry, messages, False, attempt_kwargs
             )
             secrets = _entry_secrets(entry, attempt_kwargs, url=url, headers=headers)
+            if cancel_check is not None:
+                cancel_check()
+            remaining = _remaining_before_deadline(
+                deadline,
+                clock=clock,
+                provider=entry.provider,
+                secrets=secrets,
+            )
             attempt_timeout = build_attempt_httpx_timeout(
                 raw_timeout if raw_timeout is not None else prepared_timeout,
                 remaining,
@@ -1161,8 +1179,19 @@ def _open_stream_attempt(
     now_wall: Optional[Callable[[], float]],
 ) -> Tuple[Optional[Tuple[Any, httpx.Response, Iterator[bytes], Optional[_PooledClientEntry], List[str]]], Optional[Exception]]:
     """Open a single SSE stream attempt with bounded error/preamble reads and JSON/HTML 200 detection."""
-    url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, kwargs)
-    secrets = _entry_secrets(entry, kwargs, url=url, headers=headers)
+    stream_kwargs = dict(kwargs)
+    if remaining is not None:
+        stream_kwargs["_dsa_auth_timeout"] = remaining
+    url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, stream_kwargs)
+    secrets = _entry_secrets(entry, stream_kwargs, url=url, headers=headers)
+    if cancel_check is not None:
+        cancel_check()
+    remaining = _remaining_before_deadline(
+        deadline,
+        clock=clock,
+        provider=entry.provider,
+        secrets=secrets,
+    )
     attempt_timeout = build_attempt_httpx_timeout(
         raw_timeout if raw_timeout is not None else prepared_timeout,
         remaining,
